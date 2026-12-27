@@ -2697,6 +2697,81 @@ def convert_to_base(prices: pd.DataFrame, meta: pd.DataFrame,
     return out
 
 
+BAD_ROW_FX_TOLERANCE = 0.05   # how closely a jump must match the dollar rate
+BAD_ROW_UNIT_SLIP = 20.0      # a 20x one-row jump is a pence/pounds mix-up
+
+
+def drop_bad_price_rows(ohlcv: pd.DataFrame, meta: pd.DataFrame,
+                        fx: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, pd.Timestamp]]]:
+    """Blank single rows that are in the wrong unit. Returns (frame, dropped rows).
+
+    Yahoo sometimes gives one day of a UK listing in dollars (EQQQ.L 18 Dec 2026:
+    52055 -> 66954 -> 52329, a jump equal to the dollar rate) or in pounds instead
+    of pence. A row goes only when its size matches one of those two mix-ups AND
+    the next close goes back, so genuine moves are kept. The newest row has no
+    next close: a match is held back until tomorrow confirms or rejects it."""
+    bad: list[tuple[str, pd.Timestamp]] = []
+    if ohlcv is None or ohlcv.empty:
+        return ohlcv, bad
+    usd = None
+    if fx is not None and "USDGBP=X" in getattr(fx, "columns", []):
+        usd = (1.0 / fx["USDGBP=X"]).reindex(ohlcv.index).ffill().bfill()
+    for t in sorted({c[0] for c in ohlcv.columns}):
+        close = ohlcv[(t, "Close")].dropna()
+        close = close[close > 0]
+        raw_ccy = str(meta.loc[t, "currency"]) if t in meta.index else "USD"
+        is_uk = normalize_currency(raw_ccy)[0] == "GBP"
+        vals = close.to_numpy(dtype=float)
+        good = vals[0] if len(vals) else 0.0     # last close that was not dropped
+        for i in range(1, len(vals)):
+            jumps = [vals[i] / good]
+            if i + 1 < len(vals):
+                jumps.append(vals[i] / vals[i + 1])
+            slip = (all(j > BAD_ROW_UNIT_SLIP for j in jumps)
+                    or all(j < 1 / BAD_ROW_UNIT_SLIP for j in jumps))
+            in_dollars = False
+            if is_uk and usd is not None:
+                rate = float(usd.loc[close.index[i]])
+                typical = float(np.prod(jumps)) ** (1 / len(jumps))
+                in_dollars = (rate > 1.1 and min(jumps) > 1 + (rate - 1) / 2
+                              and abs(typical / rate - 1) <= BAD_ROW_FX_TOLERANCE)
+            if slip or in_dollars:
+                bad.append((t, close.index[i]))
+            else:
+                good = vals[i]
+    if not bad:
+        return ohlcv, bad
+    out = ohlcv.copy()
+    for t, d in bad:
+        out.loc[d, [c for c in out.columns if c[0] == t]] = np.nan
+    return out, bad
+
+
+def with_latest_prices(analyst: pd.DataFrame, closes: pd.DataFrame) -> pd.DataFrame:
+    """Copy of an analyst frame whose ``current_price`` is the latest close.
+
+    Analyst rows are cached for a week together with the price of that day, so
+    target / current_price drifts as the stock moves. Both sides are in the
+    listing's own unit; if they disagree by 20x or more the units differ and the
+    stored price stays. An ``upside`` column, when present, is recomputed."""
+    if (analyst is None or analyst.empty or closes is None or closes.empty
+            or "current_price" not in analyst.columns):
+        return analyst
+    out = analyst.copy()
+    for t in out.index.intersection(closes.columns):
+        s = closes[t].dropna()
+        if s.empty or float(s.iloc[-1]) <= 0:
+            continue
+        last, old = float(s.iloc[-1]), pd.to_numeric(out.at[t, "current_price"], errors="coerce")
+        if pd.notna(old) and old > 0 and not (1 / 20 < last / old < 20):
+            continue
+        out.at[t, "current_price"] = last
+        if "upside" in out.columns:
+            tgt = pd.to_numeric(out.at[t, "target_mean"], errors="coerce")
+            out.at[t, "upside"] = (tgt / last - 1) * 100 if pd.notna(tgt) and tgt > 0 else float("nan")
+    return out
+
+
 def ticker_currency(meta: pd.DataFrame, tkr: str) -> str:
     """Return the *normalized* currency (pence-codes mapped to major)."""
     raw = str(meta.loc[tkr, "currency"]) if tkr in meta.index else "USD"
@@ -4329,11 +4404,11 @@ def build_analyst_payload(candidates: list[str], analyst: pd.DataFrame,
         s = prices_native[tkr].ffill().dropna()
         if s.empty:
             continue
-        current_native = float(s.iloc[-1])
         ccy = ticker_currency(meta, tkr)
         _, divisor = normalize_currency(str(meta.loc[tkr, "currency"]) if tkr in meta.index else "USD")
-        # Yahoo returns prices in major units; LSE pence-quoted symbols come
-        # back as pence here too, so apply the same divisor for parity with prices_native.
+        # Pence-quoted LSE symbols have BOTH the price and the target in pence:
+        # divide both, or upside reads about -99%.
+        current_native = float(s.iloc[-1]) / divisor
         target_major = float(target) / divisor
         upside_pct = (target_major / current_native - 1) * 100 if current_native else 0.0
         # Dispersion: a +40% mean off a [-10%, +90%] spread is far less actionable
@@ -4902,7 +4977,12 @@ def _bb_flags_for(tkr, row, q, signal, an, moves_for_tkr, news_items,
             f"the Street raised its target {rai:+.0f}%")
     if an is not None:
         tgt = _bb_num(an.get("target_mean"))
+        # row["latest"] is in the base currency, the target in the listing's own:
+        # compare with the native price when there is one.
         last = _bb_num(row.get("latest"))
+        native = _bb_num(an.get("current_price"))
+        if last == last and native == native:
+            last = native
         if tgt == tgt and last == last and last > 0:
             upside = (tgt / last - 1) * 100
             if upside >= 25:
@@ -8008,9 +8088,15 @@ def compute_stress_factors(prices_native, spy, qqq, meta, returns) -> list[dict]
 
 
 def estimate_move(factors: dict, scenario: dict, base_ccy: str = "GBP") -> float:
-    """First-order per-name move: b_mkt*spy + b_tech*tech + FX overlay. nan-safe.
-    Floored at -100% -- a position can't lose more than its whole value, so the
-    linear model is not allowed to overshoot past a total loss."""
+    """Per-name move (%) for a {spy, tech, usd} scenario. nan-safe.
+
+    Falls compound: a stock that moves 5% for each 1% of the market loses 5% of
+    what is LEFT each time, so sensitivities act as powers of the index move.
+    Adding them up instead put high-beta names at -90% or worse in an ordinary
+    tech correction. Gains stay linear, because compounding would inflate them.
+    Checked on 2022, 2025 and Aug 2024 sell-offs: fits as well or better, with a
+    less extreme worst case. The dollar term is added on top; floor -100%.
+    Mirrored by swParts/move in dashboard.js."""
     def _n(v):
         try:
             f = float(v)
@@ -8018,7 +8104,12 @@ def estimate_move(factors: dict, scenario: dict, base_ccy: str = "GBP") -> float
         except (TypeError, ValueError):
             return 0.0
     bm, bt = _n(factors.get("b_mkt")), _n(factors.get("b_tech"))
-    move = bm * _n(scenario.get("spy")) + bt * _n(scenario.get("tech"))
+    spy, tech = _n(scenario.get("spy")), _n(scenario.get("tech"))
+    ls = np.log(max(1 + spy / 100, 0.01))
+    lq = np.log(max(1 + (spy + tech) / 100, 0.01))
+    move = float(np.expm1(bm * ls + bt * (lq - ls))) * 100
+    if move > 0:
+        move = min(move, max(bm * spy + bt * tech, 0.0))
     if str(factors.get("ccy") or base_ccy) == SHOCKWAVE_FX_CCY and SHOCKWAVE_FX_CCY != base_ccy:
         move += _n(scenario.get("usd"))
     return max(move, -100.0)
@@ -8074,7 +8165,8 @@ for _p in SHOCKWAVE_PRESETS:
 # market exactly once (uncapped, a tech-heavy basket ended up net SHORT -- a
 # bet, not a hedge); the -1x S&P fund covers the rest. Funds are assumed priced
 # in the investor's currency (currency-hedged), so the hedge carries no dollar
-# bet. Linear, first-order, ignores fees/tracking. Mirrored in the JS.
+# bet. The hedge side is linear and ignores fees/tracking; the page takes the
+# unhedged side from estimate_move (falls compound). Mirrored in the JS.
 HEDGE_DECAY_DAYS = 63     # ~3 months of trading days for the decay example
 
 
@@ -8191,7 +8283,7 @@ def render_shockwave(payload: dict) -> str:
     <svg class="sw-field" id="sw-field" viewBox="0 0 900 350" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Resilience field"></svg>
     <details class="sw-hedge" id="sw-hedge"><summary id="sw-hedge-sum">Hedge lens</summary><div id="sw-hedge-body"></div></details>
     <div class="sw-impact" id="sw-impact"></div>
-    <div class="sw-note">First-order 2-factor estimate; likelihood + recovery are historical rules of thumb, not predictions.</div>
+    <div class="sw-note">Simple 2-factor estimate (falls compound); likelihood + recovery are historical rules of thumb, not predictions.</div>
   </div>
 </section>'''
 
@@ -10213,6 +10305,14 @@ def main(demo: bool = False, watchlist_only: bool = False,
         except Exception as e:
             print(f"WARN couldn't cache FX: {e}", file=sys.stderr)
 
+    # Blank rows Yahoo returned in the wrong unit. The parquet caches above keep
+    # the raw feed: nothing in the build reads them back.
+    ohlcv_native, bad_rows = drop_bad_price_rows(ohlcv_native, meta, fx)
+    if bad_rows:
+        prices_native = ohlcv_native.xs("Close", axis=1, level=1).copy()
+        print(f"Dropped {len(bad_rows)} wrong-unit price row(s): "
+              + ", ".join(f"{t} {d.date()}" for t, d in bad_rows))
+
     # Convert to base currency
     prices = convert_to_base(prices_native, meta, fx, base=BASE_CCY)
     bench_meta = pd.DataFrame({"currency": [BENCHMARK_CCY]}, index=[BENCHMARK])
@@ -10309,6 +10409,10 @@ def main(demo: bool = False, watchlist_only: bool = False,
     elif not demo and rating_baseline_date is None:
         print("Rating moves: building history -- the 2-week window fills in over the next fortnight")
 
+    # From here on upside is measured from the latest close, not from the price
+    # saved with the (up to a week old) analyst row. Caches/history stay as fetched.
+    analyst = with_latest_prices(analyst, prices_native)
+
     # Per-ticker news: same 7-day TTL pattern as analyst cache. Most builds
     # reuse the parquet; a fresh fetch happens roughly once per week per ticker.
     ticker_news_cache = load_ticker_news_cache()
@@ -10325,7 +10429,8 @@ def main(demo: bool = False, watchlist_only: bool = False,
         # Reuse the freshly-updated meta_cache so newly-fetched universe meta
         # entries persist into the same meta.csv as the portfolio.
         meta_cache_for_universe = load_meta_cache()
-        universe_outlook = fetch_universe_outlook(universe_tickers, meta_cache_for_universe)
+        universe_outlook = with_latest_prices(
+            fetch_universe_outlook(universe_tickers, meta_cache_for_universe), prices_native)
     else:
         universe_outlook = pd.DataFrame()
 
@@ -10450,6 +10555,10 @@ def main(demo: bool = False, watchlist_only: bool = False,
         bb_shortlist = _bb_universe_shortlist(universe_outlook, exclude=held_sold, n=40)
         if bb_shortlist:
             bb_q, bb_sig, bb_news, bb_ohlcv = _bb_deepen_universe(bb_shortlist, meta, fx)
+            if not bb_ohlcv.empty:
+                _bb_px = bb_ohlcv.xs("Close", axis=1, level=1)
+                universe_outlook = with_latest_prices(universe_outlook, _bb_px)
+                analyst = with_latest_prices(analyst, _bb_px)   # rows cached before
             bb_sector_avg = _bb_sector_avg_returns(returns, meta)
             bb_universe_obs = _bb_build_universe_observations(
                 bb_shortlist, bb_q, bb_sig, None, bb_news,

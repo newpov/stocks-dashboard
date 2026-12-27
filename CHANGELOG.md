@@ -14,6 +14,32 @@ than a barely-working prototype.
 
 ---
 
+## v3.13 — Data fixes: upside, wrong-unit prices, stress test · 27 December 2026
+
+### Fixed
+- **Analyst upside was measured from an old price.** Targets are cached for a
+  week together with that day's share price, and "vs target" used the saved
+  price. A stock that had moved since could show the wrong size, or even the
+  wrong sign. Upside is now measured from the latest close wherever the build
+  has one: holdings, watchlist, exit strategy, average upside, Big Brain and
+  the auto-watchlist. Names that are only in the 500-stock universe keep the
+  price from the weekly refresh.
+- **Upside on pence-quoted UK stocks in Re-entry ideas** divided the target by
+  100 but not the price, so it read about −99% and those names sorted last.
+  Big Brain compared some targets with a price in a different currency.
+- **Wrong-unit price rows.** The feed sometimes returns one day of a UK listing
+  in dollars, or in pounds instead of pence, which showed up as a jump of about
+  30% and straight back. Rows that match one of those two mix-ups and revert are
+  now dropped; genuine moves are kept.
+- **Shockwave overstated falls for volatile names.** Sensitivities were added
+  up, which put some stocks at −90% or worse in an ordinary tech correction.
+  Falls now compound. Against the 2022, 2025 and August 2024 sell-offs this fits
+  as well as before or slightly better, and the basket figure moves by up to six
+  points. Gains are still linear. The market / tech / FX split always adds up
+  to the move shown.
+
+---
+
 ## v3.12 — Shockwave "hedge lens" · 21 November 2026
 
 Short-side phase B (phase A was the v3.10 Bear watch).

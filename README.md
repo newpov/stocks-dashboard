@@ -579,9 +579,10 @@ daily returns on `[SPY, QQQ−SPY]` (market beta + tech tilt), with an exact
 USD-vs-GBP FX overlay — reusing the SPY and QQQ series already fetched, so no
 extra network calls.
 
-**What it is not:** a forecast. It's a deliberately simple **first-order linear**
-estimate — it ignores idiosyncratic moves, convexity, and the correlation
-breakdown that real crises bring (when everything falls together and betas
+**What it is not:** a forecast. It's a deliberately simple **two-factor**
+estimate — falls compound (a high-beta name loses a share of what is left, so
+sensitivities act as powers of the index move) while gains stay linear. It
+ignores idiosyncratic moves and the correlation breakdown that real crises bring (when everything falls together and betas
 understate the hit). Per-name moves are floored at −100% (you can't lose more
 than a position's value); low-fit names are visibly de-emphasised; the preset
 scenarios are **narrative labels mapped onto the three factors** (e.g. "crypto

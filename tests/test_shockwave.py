@@ -80,10 +80,11 @@ def test_compute_stress_factors_excludes_closed_and_missing():
 def test_estimate_move_two_factors_plus_fx():
     f_usd = {"b_mkt": 1.5, "b_tech": 0.5, "ccy": "USD"}
     sc = {"spy": -20, "tech": -10, "usd": 5}
-    # 1.5*-20 + 0.5*-10 + 5(USD) = -30 -5 +5 = -30
-    assert build.estimate_move(f_usd, sc, "GBP") == pytest.approx(-30.0)
+    # v3.13: falls compound. 0.8^1.5 * (0.7/0.8)^0.5 - 1 = -33.07%, then +5 (USD)
+    fall = (0.8 ** 1.5 * (0.7 / 0.8) ** 0.5 - 1) * 100
+    assert build.estimate_move(f_usd, sc, "GBP") == pytest.approx(fall + 5)
     f_gbp = {"b_mkt": 1.5, "b_tech": 0.5, "ccy": "GBP"}     # base ccy -> no FX term
-    assert build.estimate_move(f_gbp, sc, "GBP") == pytest.approx(-35.0)
+    assert build.estimate_move(f_gbp, sc, "GBP") == pytest.approx(fall)
     f_eur = {"b_mkt": 1.0, "b_tech": 0.0, "ccy": "EUR"}     # non-USD foreign -> no USD term
     assert build.estimate_move(f_eur, sc, "GBP") == pytest.approx(-20.0)
 
@@ -97,9 +98,9 @@ def test_basket_weighted_move_uniform_vs_weighted():
     fs = [{"b_mkt": 2.0, "b_tech": 0.0, "ccy": "GBP", "weight": 1.0},
           {"b_mkt": 0.0, "b_tech": 0.0, "ccy": "GBP", "weight": 1.0}]
     sc = {"spy": -10, "tech": 0, "usd": 0}
-    assert build.basket_weighted_move(fs, sc, "GBP") == pytest.approx(-10.0)   # mean(-20,0)
+    assert build.basket_weighted_move(fs, sc, "GBP") == pytest.approx(-9.5)    # mean(0.9^2-1, 0)
     fs[0]["weight"] = 3.0                                                       # weight the mover
-    assert build.basket_weighted_move(fs, sc, "GBP") == pytest.approx(-15.0)   # (3*-20+1*0)/4
+    assert build.basket_weighted_move(fs, sc, "GBP") == pytest.approx(-14.25)  # (3*-19+1*0)/4
 
 
 def test_recovery_estimate_bands():
@@ -186,9 +187,9 @@ def test_shockwave_button_and_js_in_source():
 
 
 def test_estimate_move_floors_at_total_loss():
-    # A position can't lose more than 100%; the linear model must not overshoot.
-    f = {"b_mkt": 2.5, "b_tech": 0.5, "ccy": "GBP"}
-    assert build.estimate_move(f, {"spy": -45, "tech": -15, "usd": 0}, "GBP") == -100.0
+    # A position can't lose more than 100%; the added dollar term must not overshoot.
+    f = {"b_mkt": 2.5, "b_tech": 3.0, "ccy": "USD"}
+    assert build.estimate_move(f, {"spy": -45, "tech": -30, "usd": -15}, "GBP") == -100.0
 
 
 def test_compute_stress_factors_ignores_unit_glitch_day():
