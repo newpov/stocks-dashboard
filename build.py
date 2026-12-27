@@ -1758,13 +1758,21 @@ def snapshot_prior_predictions() -> None:
         print(f"WARN couldn't snapshot prior predictions: {e}", file=sys.stderr)
 
 
+def _pred_question(r: dict) -> str:
+    return " ".join(str(r.get("question") or "").lower().split())
+
+
 def compute_prediction_moves(prior: list[dict], current: list[dict]) -> list[dict]:
-    """Attach delta_pp (current-prior probability) per theme. None when the
-    theme had no prior snapshot."""
-    prior_by = {r["theme"]: _pred_num(r.get("probability")) for r in (prior or [])}
+    """Attach delta_pp (current-prior probability) per theme. None when the theme
+    had no prior snapshot, or when the market behind it changed: a theme moves to
+    another strike or week as prices move ("above 4.1%" -> "above 3.9%"), and the
+    gap between two different questions is not a change of opinion."""
+    prior_by = {r["theme"]: r for r in (prior or [])}
     rows = []
     for r in current:
-        p = prior_by.get(r["theme"])
+        was = prior_by.get(r["theme"]) or {}
+        same = _pred_question(was) in ("", _pred_question(r))
+        p = _pred_num(was.get("probability")) if was and same else None
         delta = (r["probability"] - p) if (p is not None and p == p) else None
         rows.append({**r, "delta_pp": delta})
     return rows
@@ -2474,7 +2482,11 @@ def compute_rating_moves(prior_path: "Path | None",
                 })
         # Recommendation move (no-coverage transitions included)
         p_rec, c_rec = _norm_rec(p_row.get("recommendation")), cur_rec
-        if p_rec != c_rec and (p_rec or c_rec):
+        # The feed often leaves the rating blank for a day or a week while targets
+        # stay: that is a gap in the data, not coverage dropped or started.
+        gap = ((not p_rec and p_tgt is not None and pd.notna(p_tgt))
+               or (not c_rec and cur_target is not None))
+        if p_rec != c_rec and (p_rec or c_rec) and not gap:
             moves.append({
                 "ticker": tkr, "kind": "recommendation",
                 "before": p_rec, "after": c_rec,
@@ -2697,6 +2709,81 @@ def convert_to_base(prices: pd.DataFrame, meta: pd.DataFrame,
     return out
 
 
+BAD_ROW_FX_TOLERANCE = 0.05   # how closely a jump must match the dollar rate
+BAD_ROW_UNIT_SLIP = 20.0      # a 20x one-row jump is a pence/pounds mix-up
+
+
+def drop_bad_price_rows(ohlcv: pd.DataFrame, meta: pd.DataFrame,
+                        fx: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, pd.Timestamp]]]:
+    """Blank single rows that are in the wrong unit. Returns (frame, dropped rows).
+
+    Yahoo sometimes gives one day of a UK listing in dollars (EQQQ.L 18 Dec 2026:
+    52055 -> 66954 -> 52329, a jump equal to the dollar rate) or in pounds instead
+    of pence. A row goes only when its size matches one of those two mix-ups AND
+    the next close goes back, so genuine moves are kept. The newest row has no
+    next close: a match is held back until tomorrow confirms or rejects it."""
+    bad: list[tuple[str, pd.Timestamp]] = []
+    if ohlcv is None or ohlcv.empty:
+        return ohlcv, bad
+    usd = None
+    if fx is not None and "USDGBP=X" in getattr(fx, "columns", []):
+        usd = (1.0 / fx["USDGBP=X"]).reindex(ohlcv.index).ffill().bfill()
+    for t in sorted({c[0] for c in ohlcv.columns}):
+        close = ohlcv[(t, "Close")].dropna()
+        close = close[close > 0]
+        raw_ccy = str(meta.loc[t, "currency"]) if t in meta.index else "USD"
+        is_uk = normalize_currency(raw_ccy)[0] == "GBP"
+        vals = close.to_numpy(dtype=float)
+        good = vals[0] if len(vals) else 0.0     # last close that was not dropped
+        for i in range(1, len(vals)):
+            jumps = [vals[i] / good]
+            if i + 1 < len(vals):
+                jumps.append(vals[i] / vals[i + 1])
+            slip = (all(j > BAD_ROW_UNIT_SLIP for j in jumps)
+                    or all(j < 1 / BAD_ROW_UNIT_SLIP for j in jumps))
+            in_dollars = False
+            if is_uk and usd is not None:
+                rate = float(usd.loc[close.index[i]])
+                typical = float(np.prod(jumps)) ** (1 / len(jumps))
+                in_dollars = (rate > 1.1 and min(jumps) > 1 + (rate - 1) / 2
+                              and abs(typical / rate - 1) <= BAD_ROW_FX_TOLERANCE)
+            if slip or in_dollars:
+                bad.append((t, close.index[i]))
+            else:
+                good = vals[i]
+    if not bad:
+        return ohlcv, bad
+    out = ohlcv.copy()
+    for t, d in bad:
+        out.loc[d, [c for c in out.columns if c[0] == t]] = np.nan
+    return out, bad
+
+
+def with_latest_prices(analyst: pd.DataFrame, closes: pd.DataFrame) -> pd.DataFrame:
+    """Copy of an analyst frame whose ``current_price`` is the latest close.
+
+    Analyst rows are cached for a week together with the price of that day, so
+    target / current_price drifts as the stock moves. Both sides are in the
+    listing's own unit; if they disagree by 20x or more the units differ and the
+    stored price stays. An ``upside`` column, when present, is recomputed."""
+    if (analyst is None or analyst.empty or closes is None or closes.empty
+            or "current_price" not in analyst.columns):
+        return analyst
+    out = analyst.copy()
+    for t in out.index.intersection(closes.columns):
+        s = closes[t].dropna()
+        if s.empty or float(s.iloc[-1]) <= 0:
+            continue
+        last, old = float(s.iloc[-1]), pd.to_numeric(out.at[t, "current_price"], errors="coerce")
+        if pd.notna(old) and old > 0 and not (1 / 20 < last / old < 20):
+            continue
+        out.at[t, "current_price"] = last
+        if "upside" in out.columns:
+            tgt = pd.to_numeric(out.at[t, "target_mean"], errors="coerce")
+            out.at[t, "upside"] = (tgt / last - 1) * 100 if pd.notna(tgt) and tgt > 0 else float("nan")
+    return out
+
+
 def ticker_currency(meta: pd.DataFrame, tkr: str) -> str:
     """Return the *normalized* currency (pence-codes mapped to major)."""
     raw = str(meta.loc[tkr, "currency"]) if tkr in meta.index else "USD"
@@ -2823,6 +2910,7 @@ def build_positions(transactions: pd.DataFrame, prices: pd.DataFrame,
         txns["price"] = _txn_prices(txns["date"], ticker_series)
         txns = txns.dropna(subset=["price"])
         if txns.empty:
+            print(f"WARN {tkr}: price history starts after its trades, left out", file=sys.stderr)
             continue
 
         buys = txns[txns.action == "BUY"]
@@ -3872,7 +3960,8 @@ def render_detractors_strategy(contrib: pd.DataFrame, returns: pd.DataFrame,
             atr_gbp = q.get("atr14_gbp", float("nan"))
             atr_native = q.get("atr14_native", float("nan"))
             close_gbp_series = prices[tkr].dropna()
-            if pd.notna(atr_gbp) and not close_gbp_series.empty:
+            if (pd.notna(atr_gbp) and not close_gbp_series.empty
+                    and float(close_gbp_series.iloc[-1]) > 2.0 * float(atr_gbp)):   # never a negative stop
                 last_gbp = float(close_gbp_series.iloc[-1])
                 stop_gbp = last_gbp - 2.0 * float(atr_gbp)
                 stop_gbp_str = f"{BASE_SYMBOL}{stop_gbp:,.2f}"
@@ -4329,11 +4418,11 @@ def build_analyst_payload(candidates: list[str], analyst: pd.DataFrame,
         s = prices_native[tkr].ffill().dropna()
         if s.empty:
             continue
-        current_native = float(s.iloc[-1])
         ccy = ticker_currency(meta, tkr)
         _, divisor = normalize_currency(str(meta.loc[tkr, "currency"]) if tkr in meta.index else "USD")
-        # Yahoo returns prices in major units; LSE pence-quoted symbols come
-        # back as pence here too, so apply the same divisor for parity with prices_native.
+        # Pence-quoted LSE symbols have BOTH the price and the target in pence:
+        # divide both, or upside reads about -99%.
+        current_native = float(s.iloc[-1]) / divisor
         target_major = float(target) / divisor
         upside_pct = (target_major / current_native - 1) * 100 if current_native else 0.0
         # Dispersion: a +40% mean off a [-10%, +90%] spread is far less actionable
@@ -4720,6 +4809,7 @@ _BB_NEWS_CITE_DAYS = 14       # window for the best-effort citation
 _BB_TITLE_TAGS = {
     "exhausted_winner": "Running hot",
     "heavy_bleeder": "Big position bleeding",
+    "losing_ground": "Losing ground",
     "divergence": "Tape vs Street",
     "crowded_strength": "Carrying the basket",
     "quiet_breakout": "Breaking out",
@@ -4743,12 +4833,12 @@ def _bb_score(flags: list[dict]) -> tuple[float, float, int]:
 
 
 def _bb_severity(flags: list[dict]) -> str:
-    """Net weighted direction -> severity. Bearish on a big position is the
-    only 'warn'; any net-negative or single strong-bear flag is 'watch'."""
+    """Net weighted direction -> severity. Bearish on a big position or a
+    top detractor is the only 'warn'; any net-negative or single strong-bear flag is 'watch'."""
     net = sum(f["weight"] * f["dir"] for f in flags)
-    has_top_weight = any(f["id"] == "top_weight" for f in flags)
+    matters = any(f["id"] in ("top_weight", "big_detractor") for f in flags)
     strong_bear = any(f["dir"] == -1 and f["weight"] >= 2.0 for f in flags)
-    if net <= -2 and has_top_weight:
+    if net <= -2 and matters:
         return "warn"
     if net < 0 or strong_bear:
         return "watch"
@@ -4770,7 +4860,9 @@ def _bb_match_archetype(ids: set[str]) -> str | None:
     if ("downgrade" in ids and "near_high" in ids) or (
             "upgrade" in ids and "near_low" in ids):
         return "divergence"
-    if {"top_weight", "big_contributor", "extended"} <= ids:
+    if "downgrade" in ids and ("downtrend" in ids or "near_low" in ids):
+        return "losing_ground"
+    if {"big_contributor", "extended"} <= ids:
         return "crowded_strength"
     if "downtrend" not in ids and "unusual_volume" in ids and (
             "upgrade" in ids or "big_upside" in ids):
@@ -4782,7 +4874,7 @@ def _bb_match_archetype(ids: set[str]) -> str | None:
     # Context fallbacks — only when nothing richer fired.
     if "post_exit" in ids:
         return "ran_without_you"
-    if "beats_your_sector" in ids:
+    if "beats_your_sector" in ids and "downtrend" not in ids:
         return "missing_idea"
     return None
 
@@ -4902,7 +4994,12 @@ def _bb_flags_for(tkr, row, q, signal, an, moves_for_tkr, news_items,
             f"the Street raised its target {rai:+.0f}%")
     if an is not None:
         tgt = _bb_num(an.get("target_mean"))
+        # row["latest"] is in the base currency, the target in the listing's own:
+        # compare with the native price when there is one.
         last = _bb_num(row.get("latest"))
+        native = _bb_num(an.get("current_price"))
+        if last == last and native == native:
+            last = native
         if tgt == tgt and last == last and last > 0:
             upside = (tgt / last - 1) * 100
             if upside >= 25:
@@ -4914,26 +5011,33 @@ def _bb_flags_for(tkr, row, q, signal, an, moves_for_tkr, news_items,
         label = sector_name or "sector"
         add("beats_your_sector", "relative", 1.5, 1,
             f"+{beats_sector_gap:.0f}pp vs your {label}",
-            f"outpacing every {label} you own by {beats_sector_gap:.0f}pp")
+            f"beating your {label} holdings by {beats_sector_gap:.0f}pp over 12 months")
 
     return flags
 
 
-def _bb_sector_avg_returns(returns: pd.DataFrame, meta: pd.DataFrame) -> dict:
-    """Mean total_pct of OPEN holdings grouped by industry (fallback sector)."""
-    if returns is None or returns.empty:
+def _bb_sector_avg_returns(returns: pd.DataFrame, meta: pd.DataFrame,
+                           prices_native: pd.DataFrame) -> dict:
+    """Mean 12-month return of OPEN holdings grouped by industry (fallback
+    sector): the same period and currency basis as the universe's ret_12m it is
+    compared with, not the return since each purchase."""
+    if returns is None or returns.empty or prices_native is None or prices_native.empty:
         return {}
+    cutoff = prices_native.index[-1] - pd.DateOffset(months=12)
     op = returns[returns.status == "open"]
     out: dict[str, list] = {}
-    for tkr, row in op.iterrows():
+    for tkr in op.index:
         ind = ""
         if meta is not None and tkr in meta.index:
             ind = str(meta.loc[tkr, "industry"] or meta.loc[tkr, "sector"] or "").strip()
         if not ind:
             continue
-        v = _bb_num(row.get("total_pct"))
-        if v == v:
-            out.setdefault(ind, []).append(v)
+        s = prices_native[tkr].dropna() if tkr in prices_native.columns else pd.Series(dtype=float)
+        if s.empty or s.index[0] > cutoff + pd.Timedelta(days=7):
+            continue                                  # listed for less than a year
+        s = s[s.index >= cutoff]
+        if len(s) >= 30 and float(s.iloc[0]) > 0:
+            out.setdefault(ind, []).append((float(s.iloc[-1]) / float(s.iloc[0]) - 1) * 100)
     return {k: sum(vs) / len(vs) for k, vs in out.items() if vs}
 
 
@@ -4962,7 +5066,7 @@ def _bb_build_universe_observations(shortlist, quant_metrics, signals, analyst,
         if outlook is not None and tkr in outlook.index:
             sector_name = str(outlook.loc[tkr].get("industry") or "").strip()
             ret = _bb_num(outlook.loc[tkr].get("ret_12m"))
-            if sector_name in sector_avg and ret == ret:
+            if sector_name in sector_avg and ret == ret and ret > 0:   # falling less is no lead
                 gap = ret - sector_avg[sector_name]
         row = pd.Series({"status": "universe", "latest": float("nan")})
         flags = _bb_flags_for(
@@ -5066,6 +5170,9 @@ def _bb_narrative(tkr: str, flags: list[dict], archetype: str | None,
         body = (f"{tkr} is {frag('top_weight', 'a big position')} "
                 f"{frag('downtrend', 'heading the wrong way')}{street}. "
                 f"Thesis check, not hope.")
+    elif archetype == "losing_ground":
+        body = (f"{tkr} is {frag('downtrend', frag('near_low', 'falling'))} and "
+                f"{frag('downgrade')}. Thesis check, not hope.")
     elif archetype == "divergence":
         body = (f"{tkr}: the tape and the Street disagree. "
                 f"One of them is early.")
@@ -5088,7 +5195,7 @@ def _bb_narrative(tkr: str, flags: list[dict], archetype: str | None,
         body = (f"You sold {tkr} — {frag('post_exit', 'it moved after you left')}. "
                 f"Worth a look at whether the exit was early.")
     elif archetype == "missing_idea":
-        body = (f"You don't own {tkr}, but it's {frag('beats_your_sector', 'outpacing your sector')} "
+        body = (f"You don't own {tkr}, but it's {frag('beats_your_sector', 'beating your sector')} "
                 f"and {frag('unusual_volume', frag('overbought', 'stacking signals'))}. "
                 f"The one you're missing.")
     else:
@@ -5140,8 +5247,10 @@ def compute_bigbrain_observations(
         now = pd.Timestamp.now(tz="UTC")
         pool = returns[returns.status.isin(["open", "closed"])]
         open_pos = returns[returns.status == "open"]
+        # A weight rank only means something when weights differ: under equal weight
+        # every holding ties for first.
         weight_rank = open_pos["weight"].rank(ascending=False, method="min") \
-            if not open_pos.empty else pd.Series(dtype=float)
+            if open_pos["weight"].nunique() > 1 else pd.Series(dtype=float)
         top_contrib: set[str] = set()
         bottom_contrib: set[str] = set()
         if contrib is not None and not contrib.empty and "contribution_pp" in contrib:
@@ -5412,7 +5521,7 @@ def render_bigbrain_macro(top_move: dict | None, equity_share: float | None) -> 
         '<div class="bb-macro">'
         '<span class="bb-macro-tag">&#127760; Macro</span>'
         f'<span class="bb-macro-body">&ldquo;{_esc(top_move["theme"])}&rdquo; '
-        f'{arrow} {sign}{abs(d):.0f}pp to {top_move["probability"]:.0f}% this week.'
+        f'{arrow} {sign}{abs(d):.0f}pp to {top_move["probability"]:.0f}% since the last build.'
         f'{exposure} worth knowing what the crowd is pricing.</span>'
         '</div>'
     )
@@ -5555,13 +5664,13 @@ def render_market_expectations(rows: list[dict], as_of_str: str) -> str:
                       f'<span class="me-q">{_esc(r["theme"])}</span>')
         # The specific market question gives the % meaning ("Fed rate decision"
         # alone is ambiguous; "...above 4.25% after Jun meeting? — 0%" is not).
-        q = (r.get("question") or "").strip()
+        q = (r.get("question") or "").replace("**", "").strip()
         if len(q) > 78:
             q = q[:77].rstrip() + "…"
         qsub = f'<span class="me-qsub">{_esc(q)}</span>' if q else ""
         items.append(
             f'<div class="me-row"><div class="me-q-wrap">{theme_html}{qsub}</div>'
-            f'<span class="me-prob">{prob:.0f}%</span>{delta_html}'
+            f'<span class="me-prob">{"&lt;1" if 0 < prob < 1 else f"{prob:.0f}"}%</span>{delta_html}'
             f'<span class="me-bar"><i style="width:{max(0, min(100, prob)):.0f}%"></i></span>'
             f'<span class="me-src">{_esc(r["source"])}</span></div>'
         )
@@ -6403,7 +6512,28 @@ SIGNAL_STACK_HOT_WINDOW = 7    # "hot this week" lookback (days)
 SIGNAL_STACK_HOT_MIN = 3       # distinct days in the window to flag hot
 SIGNAL_STACK_KEEP_DAYS = 90    # history prune horizon
 _SS_ENGINE_NAMES = {"BB": "Big Brain idea", "VS": "Value screen",
-                    "RE": "Re-entry / upside", "RM": "Rating move"}
+                    "RI": "Re-entry idea (buy-rated, 25%+ upside)",
+                    "RM": "Rating move"}
+# "RE" rows (until v3.13) listed every sold name every day, signal or not, and
+# crowded out the rest. They are dropped from the history; "RI" replaces them.
+_SS_RETIRED_SOURCES = {"RE"}
+REENTRY_MIN_UPSIDE = 25.0      # % to the mean target, same bar as Big Brain
+
+
+def reentry_signal_names(candidates, analyst) -> list[str]:
+    """Sold names that show a re-entry signal today: analysts rate them a buy and
+    their mean target is REENTRY_MIN_UPSIDE or more above the price."""
+    out = []
+    for t in candidates or []:
+        if analyst is None or t not in analyst.index:
+            continue
+        a = analyst.loc[t]
+        tgt, px = _bb_num(a.get("target_mean")), _bb_num(a.get("current_price"))
+        if (_norm_rec(a.get("recommendation")) in ("strong_buy", "buy", "outperform")
+                and tgt == tgt and px == px and px > 0
+                and (tgt / px - 1) * 100 >= REENTRY_MIN_UPSIDE):
+            out.append(t)
+    return out
 
 
 def record_signal_history(flagged, today, history_path=SIGNAL_HISTORY,
@@ -6430,6 +6560,7 @@ def record_signal_history(flagged, today, history_path=SIGNAL_HISTORY,
     if not hist.empty:
         hist["date"] = pd.to_datetime(hist["date"]).dt.normalize()
         hist = hist[hist["date"] != today]        # idempotent same-day replace
+        hist = hist[~hist["source"].isin(_SS_RETIRED_SOURCES)]
     combined = pd.concat([hist, cur], ignore_index=True)
     if not combined.empty:
         combined["date"] = pd.to_datetime(combined["date"]).dt.normalize()
@@ -6505,8 +6636,11 @@ def compute_signal_stacking(history, as_of, price_lookup=None, name_lookup=None,
                 "ticker": tkr, "name": str(name_lookup.get(tkr, tkr)),
                 "price": price, "ccy_symbol": sym, "days": days,
                 "engines": engines, "hot": hot_days >= hot_min,
+                "flags": int(len(g[["date", "source"]].drop_duplicates())),
             })
-        rows.sort(key=lambda r: (-len(r["engines"]), -r["days"], r["ticker"]))
+        # Ties go to the most flags in total, so the capped list is not just the
+        # start of the alphabet.
+        rows.sort(key=lambda r: (-len(r["engines"]), -r["days"], -r["flags"], r["ticker"]))
         return rows[:cap]
     except Exception:
         return []
@@ -6600,7 +6734,6 @@ def build_industry_overlay_series(transactions, prices, meta, returns,
                                      [round(float(v), 4) for v in w.tolist()]))
         owned_series.sort(key=lambda x: x[1], reverse=True)
         owned_series = owned_series[:n_owned]
-        owned_names = {o[0] for o in owned_series}
         ci = 0
         for ind, _fin, dates, vals in owned_series:
             out.append({"name": ind, "kind": "owned",
@@ -6612,7 +6745,7 @@ def build_industry_overlay_series(transactions, prices, meta, returns,
             if picked >= n_nonowned:
                 break
             ind = str(g.get("industry") or "").strip()
-            if not ind or ind in owned_names:
+            if not ind or ind in owned_industries:
                 continue
             ar = g.get("avg_ret_12m")
             if ar is None or pd.isna(ar):
@@ -8008,9 +8141,15 @@ def compute_stress_factors(prices_native, spy, qqq, meta, returns) -> list[dict]
 
 
 def estimate_move(factors: dict, scenario: dict, base_ccy: str = "GBP") -> float:
-    """First-order per-name move: b_mkt*spy + b_tech*tech + FX overlay. nan-safe.
-    Floored at -100% -- a position can't lose more than its whole value, so the
-    linear model is not allowed to overshoot past a total loss."""
+    """Per-name move (%) for a {spy, tech, usd} scenario. nan-safe.
+
+    Falls compound: a stock that moves 5% for each 1% of the market loses 5% of
+    what is LEFT each time, so sensitivities act as powers of the index move.
+    Adding them up instead put high-beta names at -90% or worse in an ordinary
+    tech correction. Gains stay linear, because compounding would inflate them.
+    Checked on 2022, 2025 and Aug 2024 sell-offs: fits as well or better, with a
+    less extreme worst case. The dollar term is added on top; floor -100%.
+    Mirrored by swParts/move in dashboard.js."""
     def _n(v):
         try:
             f = float(v)
@@ -8018,7 +8157,12 @@ def estimate_move(factors: dict, scenario: dict, base_ccy: str = "GBP") -> float
         except (TypeError, ValueError):
             return 0.0
     bm, bt = _n(factors.get("b_mkt")), _n(factors.get("b_tech"))
-    move = bm * _n(scenario.get("spy")) + bt * _n(scenario.get("tech"))
+    spy, tech = _n(scenario.get("spy")), _n(scenario.get("tech"))
+    ls = np.log(max(1 + spy / 100, 0.01))
+    lq = np.log(max(1 + (spy + tech) / 100, 0.01))
+    move = float(np.expm1(bm * ls + bt * (lq - ls))) * 100
+    if move > 0:
+        move = min(move, max(bm * spy + bt * tech, 0.0))
     if str(factors.get("ccy") or base_ccy) == SHOCKWAVE_FX_CCY and SHOCKWAVE_FX_CCY != base_ccy:
         move += _n(scenario.get("usd"))
     return max(move, -100.0)
@@ -8074,7 +8218,8 @@ for _p in SHOCKWAVE_PRESETS:
 # market exactly once (uncapped, a tech-heavy basket ended up net SHORT -- a
 # bet, not a hedge); the -1x S&P fund covers the rest. Funds are assumed priced
 # in the investor's currency (currency-hedged), so the hedge carries no dollar
-# bet. Linear, first-order, ignores fees/tracking. Mirrored in the JS.
+# bet. The hedge side is linear and ignores fees/tracking; the page takes the
+# unhedged side from estimate_move (falls compound). Mirrored in the JS.
 HEDGE_DECAY_DAYS = 63     # ~3 months of trading days for the decay example
 
 
@@ -8191,7 +8336,7 @@ def render_shockwave(payload: dict) -> str:
     <svg class="sw-field" id="sw-field" viewBox="0 0 900 350" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Resilience field"></svg>
     <details class="sw-hedge" id="sw-hedge"><summary id="sw-hedge-sum">Hedge lens</summary><div id="sw-hedge-body"></div></details>
     <div class="sw-impact" id="sw-impact"></div>
-    <div class="sw-note">First-order 2-factor estimate; likelihood + recovery are historical rules of thumb, not predictions.</div>
+    <div class="sw-note">Simple 2-factor estimate (falls compound); likelihood + recovery are historical rules of thumb, not predictions.</div>
   </div>
 </section>'''
 
@@ -8381,7 +8526,7 @@ def _signal_label(signals, ticker) -> str:
 def pick_defend(returns, meta, signals, analyst, diversification_data,
                 ccy_exposure_rows, industry_groups, metrics) -> dict | None:
     """The single most material structural risk, or an honest no-pick."""
-    candidates: list[tuple[float, dict]] = []
+    candidates: list[tuple] = []        # (severity, loss size as tie-break, card)
 
     top_sector = str(metrics.get("top_sector") or "")
     top_share = metrics.get("top_share")
@@ -8389,7 +8534,7 @@ def pick_defend(returns, meta, signals, analyst, diversification_data,
     if top_sector and top_share >= DOCTOR_DEFEND_SECTOR_MIN:
         tks = _open_names_in_sector(returns, meta, top_sector)
         if tks:
-            candidates.append((top_share, {
+            candidates.append((top_share, 0.0, {
                 "lens": "defend", "tickers": tks, "verb": "trim",
                 "why": f"{top_sector} is {top_share*100:.0f}% of your open names - "
                        f"a single-sector shock would hit hard.",
@@ -8401,7 +8546,7 @@ def pick_defend(returns, meta, signals, analyst, diversification_data,
             tp = pd.to_numeric(returns.loc[t, "total_pct"], errors="coerce")
             if ("downtrend" in lab or "trending down" in lab) and tp == tp and tp < 0:
                 sev = min(1.0, abs(float(tp)) / 40.0)
-                candidates.append((sev, {
+                candidates.append((sev, abs(float(tp)), {
                     "lens": "defend", "tickers": [t], "verb": "exit",
                     "why": f"{t} is in a downtrend and down {abs(float(tp)):.0f}% - "
                            f"a clean exit candidate.",
@@ -8412,7 +8557,7 @@ def pick_defend(returns, meta, signals, analyst, diversification_data,
         share = float(share) if isinstance(share, (int, float)) and share == share else 0.0
         if share > 0.5:
             ccy = (row.get("ccy") or row.get("currency")) if isinstance(row, dict) else ""
-            candidates.append((share, {
+            candidates.append((share, 0.0, {
                 "lens": "defend", "tickers": [], "verb": "review",
                 "why": f"{ccy} is {share*100:.0f}% of the basket - concentrated FX risk.",
                 "module_key": "currency", "module_label": "Currency exposure"}))
@@ -8421,8 +8566,8 @@ def pick_defend(returns, meta, signals, analyst, diversification_data,
         return {"lens": "defend",
                 "none_reason": "No single structural risk stands out - concentration, "
                                "trend and FX all look balanced."}
-    candidates.sort(key=lambda kv: kv[0], reverse=True)
-    return candidates[0][1]
+    candidates.sort(key=lambda c: c[:2], reverse=True)
+    return candidates[0][2]
 
 
 def _q(df, ticker, col):
@@ -8439,7 +8584,7 @@ def pick_tune(returns, quant_metrics, meta, metrics) -> dict | None:
         open_idx = returns[returns["status"] == "open"].index.tolist()
         for t in open_idx:
             tp = pd.to_numeric(returns.loc[t, "total_pct"], errors="coerce")
-            rsi = _q(quant_metrics, t, "rsi")
+            rsi = _q(quant_metrics, t, "rsi14")
             if rsi == rsi and rsi >= 70 and tp == tp and tp > 0:
                 candidates.append((float(rsi) / 100.0, {
                     "lens": "tune", "tickers": [t], "verb": "take profit",
@@ -8493,8 +8638,7 @@ def pick_grow(value_rows, auto_tickers, bb_universe_obs, watchlist_payload,
         t = o.get("ticker") if isinstance(o, dict) else None
         sec = str((meta.loc[t, "sector"] if (meta is not None and t in meta.index) else "") or "")
         _add(t, (o.get("name") if isinstance(o, dict) else t), sec, 0.6, "bb")
-    for row in (watchlist_payload or {}).get("rows", []) if isinstance(watchlist_payload, dict) else []:
-        t = row.get("ticker")
+    for t, row in (watchlist_payload or {}).items():      # keyed by ticker
         _add(t, row.get("name"), row.get("sector"), 0.4, "watchlist")
     for r in (analyst_rows or []):
         t = r.get("ticker")
@@ -8537,9 +8681,9 @@ def _pct_change_window(series: pd.Series, days: int) -> float:
 
 
 def _detractor_cluster_sector(contrib, meta) -> str:
-    if contrib is None or contrib.empty or "contribution" not in contrib.columns:
+    if contrib is None or contrib.empty or "contribution_pp" not in contrib.columns:
         return ""
-    worst = contrib.sort_values("contribution").head(3)
+    worst = contrib.sort_values("contribution_pp").head(3)
     secs = set()
     for t in worst.index.tolist():
         if meta is not None and t in meta.index:
@@ -8881,7 +9025,9 @@ def render_html(returns: pd.DataFrame, prices: pd.DataFrame, meta: pd.DataFrame,
         quant_metrics=quant_metrics, diversification_data=diversification_data,
         ccy_exposure_rows=ccy_exposure_rows, industry_groups=industry_groups,
         value_rows=value_rows, auto_tickers=auto_tickers or [],
-        bb_universe_obs=bigbrain_observations, watchlist_payload=watchlist_payload,
+        bb_universe_obs=[o for o in bigbrain_observations
+                         if o.get("ownership") == "idea"],   # never "add" a holding
+        watchlist_payload=watchlist_payload,
         analyst_rows=analyst_rows, as_of=close_as_of)
     doctor_html = render_doctor(_doctor_report)
 
@@ -9259,6 +9405,7 @@ def render_html(returns: pd.DataFrame, prices: pd.DataFrame, meta: pd.DataFrame,
     open_positions = returns[returns.status == "open"] if not returns.empty else returns.iloc[0:0]
     upside_sum = 0.0
     upside_weight_sum = 0.0
+    upsides: list[float] = []
     n_open_covered = 0
     if analyst is not None and not analyst.empty:
         for tkr, r in open_positions.iterrows():
@@ -9273,9 +9420,13 @@ def render_html(returns: pd.DataFrame, prices: pd.DataFrame, meta: pd.DataFrame,
             u = (float(target) / float(cur) - 1) * 100
             w = float(r.weight) if r.weight else 1.0
             upside_sum += u * w
+            upsides.append(u)
             upside_weight_sum += w
             n_open_covered += 1
     avg_upside = (upside_sum / upside_weight_sum) if upside_weight_sum > 0 else 0.0
+    # A few collapsed names with stale targets (+1000%) can double the mean.
+    _upside_meta = ((f"median {np.median(upsides):+.0f}% &middot; " if upsides else "")
+                    + f"{n_open_covered} of {n_open} open covered")
 
     # 3. Max drawdown on the basket NAV series. The basket values are already
     #    % returns over baseline, so convert to multipliers, take cummax, and
@@ -9356,7 +9507,7 @@ def render_html(returns: pd.DataFrame, prices: pd.DataFrame, meta: pd.DataFrame,
         ("sharpe",          "Sharpe",             sharpe_value_str,              sharpe_cls,                         sharpe_meta_str),
         ("win_rate",        "Win rate",           f"{win_rate:.0f}%",            _cls(win_rate - 50),                f"{n_wins} of {n_closed_total} closed wins"),
         ("win_loss_ratio",  "Win / loss ratio",   wlr_value_str,                 wlr_cls,                            wlr_meta_str),
-        ("avg_upside",      "Avg analyst upside", f"{avg_upside:+.1f}%",         _cls(avg_upside),                   f"{n_open_covered} of {n_open} open covered"),
+        ("avg_upside",      "Avg analyst upside", f"{avg_upside:+.1f}%",         _cls(avg_upside),                   _upside_meta),
         ("max_drawdown",    "Max drawdown",       f"{max_drawdown:.1f}%",        "neg",                              ("trough: " + max_drawdown_date_str) if max_drawdown_date_str else "no drawdown yet"),
         ("top_contributor", "Top contributor",    f"{best_contrib_pp:+.1f} pp",  "pos",                              _top_contrib_meta),
         ("top_detractor",   "Top detractor",      f"{worst_contrib_pp:+.1f} pp", "neg",                              _top_detract_meta),
@@ -9415,6 +9566,7 @@ def render_html(returns: pd.DataFrame, prices: pd.DataFrame, meta: pd.DataFrame,
         "idea_tickers": _idea_tickers,
         "value_tickers": _value_tickers,
         "predictions": _pred_probs,
+        "prediction_q": {r["theme"]: _pred_question(r) for r in (prediction_rows or [])},
     }, separators=(",", ":"))
     if demo_mode:
         data_json = _json_for_script(data_dict, separators=(",", ":"))
@@ -10213,6 +10365,14 @@ def main(demo: bool = False, watchlist_only: bool = False,
         except Exception as e:
             print(f"WARN couldn't cache FX: {e}", file=sys.stderr)
 
+    # Blank rows Yahoo returned in the wrong unit. The parquet caches above keep
+    # the raw feed: nothing in the build reads them back.
+    ohlcv_native, bad_rows = drop_bad_price_rows(ohlcv_native, meta, fx)
+    if bad_rows:
+        prices_native = ohlcv_native.xs("Close", axis=1, level=1).copy()
+        print(f"Dropped {len(bad_rows)} wrong-unit price row(s): "
+              + ", ".join(f"{t} {d.date()}" for t, d in bad_rows))
+
     # Convert to base currency
     prices = convert_to_base(prices_native, meta, fx, base=BASE_CCY)
     bench_meta = pd.DataFrame({"currency": [BENCHMARK_CCY]}, index=[BENCHMARK])
@@ -10255,7 +10415,9 @@ def main(demo: bool = False, watchlist_only: bool = False,
     else:
         print("Contributors: none (no open positions)")
 
-    signals = compute_signals(prices)
+    # Listing currency, like RSI / 52-week range / moving averages beside it: in
+    # pounds, a weaker pound alone turned downtrends into "near 12M high".
+    signals = compute_signals(prices_native)
     sig_counts = signals.signal.value_counts()
     print(f"Signals: {dict(sig_counts.head(5))}")
 
@@ -10309,6 +10471,10 @@ def main(demo: bool = False, watchlist_only: bool = False,
     elif not demo and rating_baseline_date is None:
         print("Rating moves: building history -- the 2-week window fills in over the next fortnight")
 
+    # From here on upside is measured from the latest close, not from the price
+    # saved with the (up to a week old) analyst row. Caches/history stay as fetched.
+    analyst = with_latest_prices(analyst, prices_native)
+
     # Per-ticker news: same 7-day TTL pattern as analyst cache. Most builds
     # reuse the parquet; a fresh fetch happens roughly once per week per ticker.
     ticker_news_cache = load_ticker_news_cache()
@@ -10325,7 +10491,8 @@ def main(demo: bool = False, watchlist_only: bool = False,
         # Reuse the freshly-updated meta_cache so newly-fetched universe meta
         # entries persist into the same meta.csv as the portfolio.
         meta_cache_for_universe = load_meta_cache()
-        universe_outlook = fetch_universe_outlook(universe_tickers, meta_cache_for_universe)
+        universe_outlook = with_latest_prices(
+            fetch_universe_outlook(universe_tickers, meta_cache_for_universe), prices_native)
     else:
         universe_outlook = pd.DataFrame()
 
@@ -10450,7 +10617,11 @@ def main(demo: bool = False, watchlist_only: bool = False,
         bb_shortlist = _bb_universe_shortlist(universe_outlook, exclude=held_sold, n=40)
         if bb_shortlist:
             bb_q, bb_sig, bb_news, bb_ohlcv = _bb_deepen_universe(bb_shortlist, meta, fx)
-            bb_sector_avg = _bb_sector_avg_returns(returns, meta)
+            if not bb_ohlcv.empty:
+                _bb_px = bb_ohlcv.xs("Close", axis=1, level=1)
+                universe_outlook = with_latest_prices(universe_outlook, _bb_px)
+                analyst = with_latest_prices(analyst, _bb_px)   # rows cached before
+            bb_sector_avg = _bb_sector_avg_returns(returns, meta, prices_native)
             bb_universe_obs = _bb_build_universe_observations(
                 bb_shortlist, bb_q, bb_sig, None, bb_news,
                 sector_avg=bb_sector_avg, outlook=universe_outlook)
@@ -10499,11 +10670,14 @@ def main(demo: bool = False, watchlist_only: bool = False,
     except Exception as e:
         print(f"WARN Big Brain universe lane skipped: {e}", file=sys.stderr)
 
-    # v3.3 Shockwave: per-name 2-factor sensitivities (uses the RAW SPY/QQQ price
-    # series + native prices, all in scope here), threaded into render_html.
-    stress_factors = compute_stress_factors(prices_native, bench, nasdaq_b, meta, returns)
+    # v3.3 Shockwave: per-name 2-factor sensitivities, native prices against the
+    # indices in dollars. NOT bench / nasdaq_b: those are converted to the base
+    # currency, which mixes the dollar into the market betas (it has its own slider).
+    stress_factors = compute_stress_factors(prices_native, bench_native, nasdaq_native,
+                                            meta, returns)
     # v3.12 hedge lens: daily-reset -1x/-3x decay on the same raw index prices.
-    hedge_decay = {"spx": inverse_fund_decay(bench), "ndx": inverse_fund_decay(nasdaq_b)}
+    hedge_decay = {"spx": inverse_fund_decay(bench_native),
+                   "ndx": inverse_fund_decay(nasdaq_native)}
 
     # v3.4 #2: record today's non-owned signal flags (real builds only) and load
     # the rolling history for the Signal-stacking panel. Demo reads only.
@@ -10516,7 +10690,8 @@ def main(demo: bool = False, watchlist_only: bool = False,
         _flagged = {
             "BB": [t for t in _bb_ideas if t not in _ss_open],
             "VS": [t for t in _vs_pass if t not in _ss_open],
-            "RE": [t for t in (analyst_candidates or []) if t not in _ss_open],
+            "RI": [t for t in reentry_signal_names(analyst_candidates, analyst)
+                   if t not in _ss_open],
             "RM": [m["ticker"] for m in (rating_moves or [])
                    if _is_rm_upgrade(m) and m.get("ticker") not in _ss_open],
         }

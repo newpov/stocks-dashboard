@@ -1947,7 +1947,19 @@ document.getElementById('hero-chart').addEventListener('click', (e) => {
     function col(m){return m<-3?LOSS:m>3?GAIN:FLAT;}
     function fmt(x){return (x>0?'+':'')+Math.round(x)+'%';}
     function rad(f){if(sizeMode==='eq')return 5; if(sizeMode==='w'){var w=f.weight||1; return 3+Math.min(6,w*2.1);} if(!f.mcap)return 5; return 3+Math.sqrt(f.mcap/maxMc)*7;}
-    function move(f,sc){var bm=(f.b_mkt===f.b_mkt&&f.b_mkt!=null)?f.b_mkt:0, bt=(f.b_tech===f.b_tech&&f.b_tech!=null)?f.b_tech:0; var m=bm*sc.spy+bt*sc.tech; if((f.ccy||base)===SHOCKWAVE.fx_ccy && SHOCKWAVE.fx_ccy!==base) m+=sc.usd; return Math.max(m,-100);}
+    // Mirrors estimate_move in build.py: falls compound, gains stay linear. The
+    // market/tech/FX parts always add up to the move shown.
+    function swParts(f,sc){
+      var n=function(v){return (v===v&&v!=null)?+v:0;}, bm=n(f.b_mkt), bt=n(f.b_tech);
+      var ls=Math.log(Math.max(1+sc.spy/100,0.01)), lq=Math.log(Math.max(1+(sc.spy+sc.tech)/100,0.01));
+      var a=bm*ls, b=bt*(lq-ls), L=a+b, m=Math.expm1(L)*100, lm=bm*sc.spy, lt=bt*sc.tech;
+      var fx=((f.ccy||base)===SHOCKWAVE.fx_ccy && SHOCKWAVE.fx_ccy!==base)?sc.usd:0;
+      if(m>0 && lm+lt>0 && lm+lt<m) return {mkt:lm,tech:lt,fx:fx};
+      if(m>0 && lm+lt<=0) m=0;
+      var k=Math.abs(L)>1e-9?m/L:100;
+      return {mkt:a*k,tech:b*k,fx:fx};
+    }
+    function move(f,sc){var p=swParts(f,sc); return Math.max(p.mkt+p.tech+p.fx,-100);}
     function recov(b){if(b>=-6)return null; if(b>=-15)return'~1 year'; if(b>=-25)return'~2 years'; if(b>=-40)return'~4 years'; return'~5-6 years';}
     // v3.12 hedge lens: mirrors hedge_mix / hedged_move in build.py.
     var HM=(SHOCKWAVE.hedge&&SHOCKWAVE.hedge.mix)||null, HD=(SHOCKWAVE.hedge&&SHOCKWAVE.hedge.decay)||{};
@@ -2038,7 +2050,7 @@ document.getElementById('hero-chart').addEventListener('click', (e) => {
       impact.innerHTML=ihead+shown.map(function(x){
         var neg=x.m<0, w=(Math.abs(x.m)/mx)*46, c=col(x.m);
         var fxApplies=((x.f.ccy||base)===SHOCKWAVE.fx_ccy && SHOCKWAVE.fx_ccy!==base);
-        var mktC=(x.f.b_mkt||0)*sc.spy, techC=(x.f.b_tech||0)*sc.tech, fxC=fxApplies?sc.usd:0;
+        var pt=swParts(x.f,sc), mktC=pt.mkt, techC=pt.tech, fxC=pt.fx;
         var rawSum=mktC+techC+fxC;
         var brk='market '+fmt(mktC)+' + tech '+fmt(techC)+(fxApplies?' + FX '+fmt(fxC):'')+' = '+fmt(rawSum)+(rawSum<-100?' (capped at -100%)':'');
         return '<div class="sw-ibar" title="'+brk+'"><span style="width:56px;font-weight:600">'+x.t+'</span>'
@@ -2349,7 +2361,9 @@ document.getElementById('hero-chart').addEventListener('click', (e) => {
   const newValue = (LAST_LOOK.value_tickers || []).filter(t => !prevValue.includes(t));
   if (newValue.length) items.push(`<b>${newValue.length}</b> new value pick${newValue.length > 1 ? 's' : ''}: ${newValue.join(', ')}`);
   const pm = [], pp = LAST_LOOK.predictions || {}, ppp = prev.predictions || {};
-  for (const k in pp) { if (k in ppp) { const d = pp[k] - ppp[k]; if (Math.abs(d) >= 3) pm.push(`${k} ${d >= 0 ? '+' : ''}${d.toFixed(0)}pp`); } }
+  const pq = LAST_LOOK.prediction_q || {}, ppq = prev.prediction_q || {};
+  // Only compare the same question: a theme can move to another strike or week.
+  for (const k in pp) { if (k in ppp && pq[k] && pq[k] === ppq[k]) { const d = pp[k] - ppp[k]; if (Math.abs(d) >= 3) pm.push(`${k} ${d >= 0 ? '+' : ''}${d.toFixed(0)}pp`); } }
   if (pm.length) items.push(pm.join(' &middot; '));
   store();
   if (!items.length) return;
