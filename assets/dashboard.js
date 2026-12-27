@@ -2361,7 +2361,9 @@ document.getElementById('hero-chart').addEventListener('click', (e) => {
   const newValue = (LAST_LOOK.value_tickers || []).filter(t => !prevValue.includes(t));
   if (newValue.length) items.push(`<b>${newValue.length}</b> new value pick${newValue.length > 1 ? 's' : ''}: ${newValue.join(', ')}`);
   const pm = [], pp = LAST_LOOK.predictions || {}, ppp = prev.predictions || {};
-  for (const k in pp) { if (k in ppp) { const d = pp[k] - ppp[k]; if (Math.abs(d) >= 3) pm.push(`${k} ${d >= 0 ? '+' : ''}${d.toFixed(0)}pp`); } }
+  const pq = LAST_LOOK.prediction_q || {}, ppq = prev.prediction_q || {};
+  // Only compare the same question: a theme can move to another strike or week.
+  for (const k in pp) { if (k in ppp && pq[k] && pq[k] === ppq[k]) { const d = pp[k] - ppp[k]; if (Math.abs(d) >= 3) pm.push(`${k} ${d >= 0 ? '+' : ''}${d.toFixed(0)}pp`); } }
   if (pm.length) items.push(pm.join(' &middot; '));
   store();
   if (!items.length) return;

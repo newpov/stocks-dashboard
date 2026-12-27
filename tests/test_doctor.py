@@ -238,7 +238,7 @@ def test_pick_defend_fx_uses_real_ccy_key():
 
 def _quant_df(rows):
     # rows: list of (ticker, rsi)
-    return pd.DataFrame([{"rsi": r} for (_, r) in rows],
+    return pd.DataFrame([{"rsi14": r} for (_, r) in rows],   # compute_quant_metrics' column
                         index=[t for (t, _) in rows])
 
 

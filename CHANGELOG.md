@@ -14,7 +14,7 @@ than a barely-working prototype.
 
 ---
 
-## v3.13 — Data fixes: upside, wrong-unit prices, stress test · 27 December 2026
+## v3.13 — Data fixes: a full check of the page's figures · 27 December 2026
 
 ### Fixed
 - **Analyst upside was measured from an old price.** Targets are cached for a
@@ -37,6 +37,31 @@ than a barely-working prototype.
   as well as before or slightly better, and the basket figure moves by up to six
   points. Gains are still linear. The market / tech / FX split always adds up
   to the move shown.
+- **The Doctor missed things.** Its "take profit" check and its "losses cluster
+  in one sector" check looked for columns that don't exist, so neither could
+  ever fire. The exit pick went to the first qualifying name alphabetically, not
+  the biggest loss, and "Grow" could suggest a stock already held.
+- **Stress-test sensitivities** were fitted against the indices converted to
+  pounds, although the dollar has its own slider. They now use the indices in
+  dollars. Preset results move by one to three points; the hedge lens's market
+  and inverse-fund figures change more.
+- **Signal stacking counted every sold name every day** as a re-entry signal and
+  listed ties alphabetically. A sold name now needs a buy rating and 25%+ upside,
+  and ties go to the names with the most flags.
+- **Big Brain compared different periods**: a stock's 12-month return against
+  the return since each holding was bought. Both are now 12 months, and a stock
+  that is falling is no longer "the one you're missing". The "#1 weight" tag is
+  gone under equal weight, where every holding ties for first.
+- **Market expectations showed moves that never happened** when a theme switched
+  to another threshold or week ("above 4.1%" to "above 3.9%"). A change is now
+  shown only for the same question, and tiny odds read "<1%" instead of "0%".
+- **Rating moves** treated a blank rating in the feed as coverage dropped or
+  started. More than half of the listed rating changes were these blanks.
+- **Technical signals** were computed on prices in pounds, so a weaker pound
+  could turn a downtrend into "near 12M high". They now use the listing currency.
+- Average analyst upside also shows the median, volatile names no longer get a
+  stop below zero, and the hero's "not owned" industry markers skip every
+  industry held.
 
 ---
 

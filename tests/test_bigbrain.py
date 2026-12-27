@@ -629,11 +629,19 @@ def test_build_universe_observations():
 
 
 def test_sector_avg_returns():
-    returns = pd.DataFrame({"status": ["open", "open"], "total_pct": [10.0, 30.0]},
-                           index=["A", "B"])
-    meta = pd.DataFrame({"industry": ["Semis", "Semis"], "sector": ["Tech", "Tech"]},
-                        index=["A", "B"])
-    avg = build._bb_sector_avg_returns(returns, meta)
+    # 12-month returns, not the return since each purchase (total_pct).
+    returns = pd.DataFrame({"status": ["open"] * 3, "total_pct": [-90.0, 500.0, 7.0]},
+                           index=["A", "B", "NEW"])
+    meta = pd.DataFrame({"industry": ["Semis"] * 3, "sector": ["Tech"] * 3},
+                        index=["A", "B", "NEW"])
+    days = pd.bdate_range("2025-06-02", "2026-12-24")
+    year_ago = days >= pd.Timestamp("2025-12-24")
+    px = pd.DataFrame({"A": 100.0, "B": 100.0, "NEW": 50.0}, index=days)
+    px.loc[year_ago, "A"] = 200.0
+    px.loc[year_ago, "B"] = 50.0
+    px.loc[days[-1], ["A", "B"]] = [220.0, 65.0]          # +10% and +30%
+    px.loc[days < pd.Timestamp("2026-10-01"), "NEW"] = float("nan")   # under a year
+    avg = build._bb_sector_avg_returns(returns, meta, px)
     assert round(avg["Semis"], 1) == 20.0
 
 

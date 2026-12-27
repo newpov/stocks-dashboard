@@ -376,7 +376,7 @@ point: it surfaces the cross-panel coincidences a daily scan would miss.
 already-cached outlook fields (analyst upside × coverage + 12-month momentum +
 recommendation), takes the top ~40, and "deepens" them — fetching OHLCV + news
 and computing the same quant/signals holdings use — so unowned names compete on
-equal footing. A `beats_your_sector` relational flag ("outpacing every semi you
+equal footing. A `beats_your_sector` relational flag ("beating the semis you
 own") keeps idea cards genuinely distinct from the Industry-outlook leaderboard.
 
 **Each card** shows a one-line verdict in a confident, plain-English voice;
@@ -596,7 +596,7 @@ Non-owned discovery names churn build-to-build — a stock the engines flag toda
 may be gone tomorrow when things recompute. This toggled panel (notepad icon,
 next to the Doctor, default off) keeps a **monthly reference** of names that keep
 coming back. Four engines feed it — **Big Brain ideas, Value screen, Re-entry
-ideas, Rating-moves upgrades** — and each build appends that day's non-owned flags
+ideas (buy-rated, 25%+ upside), Rating-moves upgrades** — and each build appends that day's non-owned flags
 to a small committed history file (`data/signal_history.parquet`: `{date, ticker,
 source}`, tickers + dates only, pruned to 90 days — the same public-safe class as
 the analyst history).
