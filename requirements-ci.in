@@ -8,11 +8,15 @@
 #     --python-platform x86_64-unknown-linux-gnu --generate-hashes \
 #     --exclude-newer <today minus 14 days> -o requirements-ci.txt
 # Local/forker installs keep using the looser requirements.txt.
-yfinance==1.4.0
+yfinance==1.8.0
 pandas==3.0.3
-pyarrow==24.0.0
+pyarrow==26.0.1
 openpyxl==3.1.5
 feedparser==6.0.12
 # Security floor (v3.9.1): soupsieve <4.0 has 2 high + 1 moderate ReDoS/DoS
 # advisories (GHSA-6655-6qjp-jx7x, GHSA-7g44-g9rc-x53w, GHSA-mmhr-3c5m-f64f).
 soupsieve==4.0.1
+# Security floor (v3.13.1): both packages bundle their own Brotli decoder;
+# CVE-2026-111497 is fixed in pyarrow 26.0.1 and curl_cffi 0.17.0. Advisory
+# databases do not list curl_cffi, so nothing warns if it slips back.
+curl_cffi>=0.17.0

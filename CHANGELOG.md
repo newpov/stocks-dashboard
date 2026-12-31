@@ -14,6 +14,32 @@ than a barely-working prototype.
 
 ---
 
+## v3.13.1 — Security update, and the news is back · 31 December 2026
+
+### Security
+- **`pyarrow` 26.0.1 and `curl_cffi` 0.17+.** Both carry their own copy of the
+  Brotli decoder affected by CVE-2026-111497. The dashboard's own files don't
+  use Brotli, but downloads can. `curl_cffi` isn't covered by the GitHub alert,
+  so it now has a minimum version of its own, and a test keeps both in place.
+
+### Fixed
+- **Stock news had been empty since October.** Yahoo retired the address that
+  `yfinance` 1.4.0 used. Now on 1.8.0, which uses the new one. Prices and
+  analyst figures are the same with both versions.
+- **A failed fetch no longer erases saved headlines.** It used to replace them
+  with an empty list and wait a week before trying again. Saved headlines now
+  stay for up to 30 days, and the stock is asked again on the next build.
+- **Market headlines came from one source.** Yahoo's feed had closed. The panel
+  now mixes Yahoo Finance, CNBC and MarketWatch, with up to four from each
+  first. Three of the live-news worker's five feeds had closed or stopped
+  updating, and were replaced.
+
+### Added
+- **Warnings when news goes quiet.** A build now reports a closed or stale feed,
+  and an outage in the per-stock news.
+
+---
+
 ## v3.13 — Data fixes: a full check of the page's figures · 27 December 2026
 
 ### Fixed

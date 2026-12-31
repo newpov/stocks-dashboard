@@ -92,6 +92,8 @@ ANALYST_TTL_DAYS = 7    # refetch a ticker's analyst data when older than this
 TICKER_NEWS_CACHE = ROOT / "data" / "ticker_news_cache.parquet"
 TICKER_NEWS_TTL_DAYS = 7   # same 7-day cadence as analyst data
 TICKER_NEWS_TOP_N = 5      # items stored per ticker
+TICKER_NEWS_EMPTY_TTL_DAYS = 1  # a row with no headlines is asked again next day
+TICKER_NEWS_KEEP_DAYS = 30      # saved headlines survive failed fetches this long
 
 # v1.9 Pocket Lesson: 100 short, beginner-friendly tips tied to concepts the
 # dashboard actually surfaces. JS picks one at random on each page load; a
@@ -977,10 +979,14 @@ FX_CACHE = ROOT / "data" / "fx_cache.parquet"
 # Free RSS feeds polled at build time for the news panel. Order matters only
 # for the tie-break when two feeds publish the same headline at the same second.
 NEWS_FEEDS = [
-    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+    ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC&region=US&lang=en-US"),
+    ("CNBC Business", "https://www.cnbc.com/id/10001147/device/rss/rss.html"),
+    ("CNBC Economy",  "https://www.cnbc.com/id/20910258/device/rss/rss.html"),
     ("MarketWatch",   "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
 ]
 NEWS_MAX_ITEMS = 12
+NEWS_MAX_PER_SOURCE = 4    # so one busy feed cannot fill the whole panel
+NEWS_STALE_DAYS = 14       # a feed whose newest item is older than this is dead
 
 # URL of the deployed Cloudflare Worker (see worker/README.md for how to
 # deploy). Empty string disables live refresh — the page then shows only the
@@ -1984,10 +1990,13 @@ def fetch_universe_outlook(universe: list[str], meta_cache: pd.DataFrame,
     return df
 
 
-def fetch_news(max_items: int = NEWS_MAX_ITEMS) -> list[dict]:
+def fetch_news(max_items: int = NEWS_MAX_ITEMS, dead: list[str] | None = None) -> list[dict]:
     """Pull recent headlines from a couple of free finance RSS feeds.
 
-    Returns a list of {title, link, source, published (ISO), published_pretty}.
+    Returns a list of {title, link, source, published (ISO), published_pretty},
+    newest first, at most NEWS_MAX_PER_SOURCE per feed while others have items.
+    Names of feeds that failed, came back empty or stopped updating are appended
+    to ``dead`` when the caller passes a list.
     Build-time only; if feedparser or the network is unavailable, returns [].
     """
     try:
@@ -2002,7 +2011,10 @@ def fetch_news(max_items: int = NEWS_MAX_ITEMS) -> list[dict]:
             feed = feedparser.parse(url)
         except Exception as e:
             print(f"WARN news fetch failed for {source}: {e}", file=sys.stderr)
+            if dead is not None:
+                dead.append(source)
             continue
+        found: list[dict] = []
         for entry in feed.entries:
             link = (entry.get("link") or "").strip()
             title = (entry.get("title") or "").strip()
@@ -2014,13 +2026,28 @@ def fetch_news(max_items: int = NEWS_MAX_ITEMS) -> list[dict]:
                 pub_dt = datetime(*pub_struct[:6], tzinfo=timezone.utc)
             else:
                 pub_dt = datetime.now(timezone.utc)
-            items.append({
+            found.append({
                 "title": title, "link": link, "source": source,
                 "published": pub_dt.isoformat(), "published_dt": pub_dt,
             })
-    items.sort(key=lambda x: x["published_dt"], reverse=True)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=NEWS_STALE_DAYS)
+        if any(it["published_dt"] >= cutoff for it in found):
+            items.extend(found)
+        elif dead is not None:
+            dead.append(source)
+    newest = lambda x: x["published_dt"]
+    items.sort(key=newest, reverse=True)
+    picked: list[dict] = []
+    spare: list[dict] = []
+    per_source: dict[str, int] = {}
+    for it in items:
+        n = per_source.get(it["source"], 0)
+        per_source[it["source"]] = n + 1
+        (picked if n < NEWS_MAX_PER_SOURCE else spare).append(it)
+    picked = picked[:max_items]
+    picked = sorted(picked + spare[:max_items - len(picked)], key=newest, reverse=True)
     out = []
-    for it in items[:max_items]:
+    for it in picked:
         out.append({
             "title": it["title"], "link": it["link"], "source": it["source"],
             "published": it["published"],
@@ -2566,14 +2593,23 @@ def fetch_ticker_news(tickers: list[str], cache: pd.DataFrame,
                       ttl_days: int = TICKER_NEWS_TTL_DAYS,
                       top_n: int = TICKER_NEWS_TOP_N) -> tuple[pd.DataFrame, set[str]]:
     """Per-ticker yfinance news with the same parquet-cache + per-row
-    ``fetched_at`` TTL pattern as the analyst cache. Returns (cache, failed)."""
+    ``fetched_at`` TTL pattern as the analyst cache. Returns (cache, failed).
+
+    v3.13.1: a failed fetch leaves the saved row and its date alone, so good
+    headlines stay up and the ticker is asked again on the next build. An empty
+    reply for a ticker that had headlines counts as a failure too (that is how
+    Yahoo retiring an address first looks). After TICKER_NEWS_KEEP_DAYS without
+    a successful fetch the row is dropped."""
     now = pd.Timestamp.now(tz="UTC")
     stale_cutoff = now - pd.Timedelta(days=ttl_days)
+    empty_cutoff = now - pd.Timedelta(days=TICKER_NEWS_EMPTY_TTL_DAYS)
+    has_items = lambda t: t in cache.index and cache.loc[t, "items_json"] not in (None, "", "[]")
     to_fetch: list[str] = []
     for t in tickers:
         if t not in cache.index:
             to_fetch.append(t)
-        elif pd.isna(cache.loc[t, "fetched_at"]) or cache.loc[t, "fetched_at"] < stale_cutoff:
+        elif (pd.isna(cache.loc[t, "fetched_at"])
+              or cache.loc[t, "fetched_at"] < (stale_cutoff if has_items(t) else empty_cutoff)):
             to_fetch.append(t)
     if not to_fetch:
         return cache, set()
@@ -2597,7 +2633,7 @@ def fetch_ticker_news(tickers: list[str], cache: pd.DataFrame,
             }, None
         except Exception as e:
             print(f"  news fail {t}: {e}", file=sys.stderr)
-            return t, {"items_json": "[]", "fetched_at": now}, str(e)
+            return t, None, str(e)
 
     rows = []
     failed: set[str] = set()
@@ -2605,15 +2641,23 @@ def fetch_ticker_news(tickers: list[str], cache: pd.DataFrame,
         futures = {ex.submit(one, t): t for t in to_fetch}
         for i, fut in enumerate(as_completed(futures), 1):
             t, data, err = fut.result()
-            rows.append({"ticker": t, **data})
-            if err is not None:
+            if err is not None or (data["items_json"] == "[]" and has_items(t)):
                 failed.add(t)
+            else:
+                rows.append({"ticker": t, **data})
             if i % 30 == 0 or i == len(to_fetch):
                 print(f"  news: {i}/{len(to_fetch)}", flush=True)
 
-    new_df = pd.DataFrame(rows).set_index("ticker")
-    combined = (pd.concat([cache.drop(index=[t for t in to_fetch if t in cache.index]), new_df])
-                if not cache.empty else new_df)
+    if failed:
+        print(f"WARN ticker news: {len(failed)} of {len(to_fetch)} fetches failed; "
+              f"saved headlines kept", file=sys.stderr)
+    keep_cutoff = now - pd.Timedelta(days=TICKER_NEWS_KEEP_DAYS)
+    expired = {t for t in failed if t in cache.index
+               and not cache.loc[t, "fetched_at"] >= keep_cutoff}
+    kept = cache.drop(index=[t for t in to_fetch
+                             if t in cache.index and (t not in failed or t in expired)])
+    new_df = pd.DataFrame(rows, columns=["ticker", "items_json", "fetched_at"]).set_index("ticker")
+    combined = kept if new_df.empty else new_df if kept.empty else pd.concat([kept, new_df])
     combined = combined[~combined.index.duplicated(keep="last")].sort_index()
     TICKER_NEWS_CACHE.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -10223,7 +10267,9 @@ def _is_sample_build(demo: bool, source: str) -> bool:
     return demo or source == "csv"
 
 
-def source_health_warnings(news_items, pred_current, pred_themes, ai_fresh) -> list[str]:
+def source_health_warnings(news_items, pred_current, pred_themes, ai_fresh,
+                           ticker_news=None, news_tickers=(), news_failed=(),
+                           dead_feeds=()) -> list[str]:
     """v3.8.2: one ASCII message per outside source that returned nothing on a
     live build. Kalshi once dropped a JSON field and its whole feed went silent
     for weeks without any signal; main() prints these as GitHub Actions
@@ -10241,6 +10287,17 @@ def source_health_warnings(news_items, pred_current, pred_themes, ai_fresh) -> l
     if ai_fresh is None or getattr(ai_fresh, "empty", True):
         out.append("AI capex fetch returned nothing (yfinance statements); "
                    "the AI build-out module is showing stored history only.")
+    for name in dead_feeds:
+        out.append(f"News feed '{name}' failed, was empty or has stopped updating.")
+    # v3.13.1: per-stock news died in Oct 2026 and nobody noticed for two months.
+    asked = list(news_tickers)
+    if asked and ticker_news is not None:
+        have = sum(1 for t in asked if t in ticker_news.index
+                   and ticker_news.loc[t, "items_json"] not in (None, "", "[]"))
+        bad = len(set(news_failed))
+        if have < len(asked) / 2 or bad >= max(10, len(asked) / 4):
+            out.append(f"Stock news: {bad} fetches failed and only {have} of {len(asked)} "
+                       f"stocks have headlines (yfinance may need an update).")
     return out
 
 
@@ -10496,7 +10553,8 @@ def main(demo: bool = False, watchlist_only: bool = False,
     else:
         universe_outlook = pd.DataFrame()
 
-    news_items = fetch_news()
+    dead_feeds: list[str] = []
+    news_items = fetch_news(dead=dead_feeds)
 
     # In demo mode we inline SortableJS so the standalone demo.html works when
     # opened directly from disk (no vendor/ adjacent). Real builds keep the
@@ -10605,7 +10663,10 @@ def main(demo: bool = False, watchlist_only: bool = False,
           f"cohort companies, {len(ai_capex_history)} quarter rows "
           f"({'live' if not demo else 'stored'})")
     if not demo:   # demo reads caches, so only the live build can judge sources
-        for _w in source_health_warnings(news_items, pred_current, pred_themes, _ai_fresh):
+        for _w in source_health_warnings(
+                news_items, pred_current, pred_themes, _ai_fresh,
+                ticker_news=ticker_news, news_tickers=all_fetch_tickers,
+                news_failed=news_failed, dead_feeds=dead_feeds):
             print(f"::warning title=Source health::{_w}")
 
     # v2.2 Big Brain: universe discovery lane (shortlist + deepen)
