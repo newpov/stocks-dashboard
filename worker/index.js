@@ -12,11 +12,11 @@
 // Finance-focused feed allowlist. Narrower than "top stories" feeds, so
 // irrelevant general/politics headlines don't leak in. Add/remove freely.
 const FEEDS = [
-  { source: "MarketWatch",   url: "https://feeds.content.dowjones.io/public/rss/mw_marketpulse" },
-  { source: "MarketWatch",   url: "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines" },
+  { source: "MarketWatch",   url: "https://feeds.content.dowjones.io/public/rss/mw_topstories" },
   { source: "Motley Fool",   url: "https://www.fool.com/feeds/index.aspx" },
   { source: "CNBC Business", url: "https://www.cnbc.com/id/10001147/device/rss/rss.html" },
-  { source: "Yahoo Finance", url: "https://finance.yahoo.com/rss/topstories" },
+  { source: "CNBC Economy",  url: "https://www.cnbc.com/id/20910258/device/rss/rss.html" },
+  { source: "Yahoo Finance", url: "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC&region=US&lang=en-US" },
 ];
 
 const MAX_ITEMS = 30;   // returned to the browser; the UI filters down to ~6 visible

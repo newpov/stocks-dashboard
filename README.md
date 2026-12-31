@@ -1009,9 +1009,8 @@ them directly from a static page. The Worker fetches them server-side
 
 Three things the Worker does for free:
 
-1. **Source-allowlists** to a hand-picked set of finance feeds (MarketWatch
-   market-pulse + real-time, Motley Fool, CNBC Business, Yahoo Finance top
-   stories). Keeps it from being an open proxy.
+1. **Source-allowlists** to a hand-picked set of finance feeds (MarketWatch,
+   Motley Fool, CNBC Business, CNBC Economy, Yahoo Finance). Keeps it from being an open proxy.
 2. **Filters by finance keywords** so non-finance items leaking into top-story
    feeds (politics, lifestyle) get dropped.
 3. **Edge-caches for 10 minutes**, so even a busy day's worth of visitors
