@@ -20,6 +20,7 @@ const FEEDS = [
 ];
 
 const MAX_ITEMS = 30;   // returned to the browser; the UI filters down to ~6 visible
+const MAX_PER_SOURCE = 8;   // so one busy feed cannot push the others out
 const CACHE_TTL_SECONDS = 600;   // 10 min — RSS publishers don't update faster
 
 // Second-line defence: skip headlines whose title doesn't look finance-shaped.
@@ -86,7 +87,15 @@ export default {
       deduped.push(item);
     }
     deduped.sort((a, b) => new Date(b.published) - new Date(a.published));
-    const items = deduped.slice(0, MAX_ITEMS);
+    // Newest MAX_PER_SOURCE of each feed first; leftovers only fill empty places.
+    const taken = {};
+    const first = [], spare = [];
+    for (const item of deduped) {
+      taken[item.source] = (taken[item.source] || 0) + 1;
+      (taken[item.source] <= MAX_PER_SOURCE ? first : spare).push(item);
+    }
+    const items = first.concat(spare).slice(0, MAX_ITEMS)
+      .sort((a, b) => new Date(b.published) - new Date(a.published));
 
     const response = jsonResponse({
       items,
